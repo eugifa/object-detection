@@ -1,0 +1,30 @@
+x-workspace: &workspace
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: object-detection:jazzy
+
+services:
+  dev:
+    <<: *workspace
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./ros2_ws/src:/ros2_ws/src
+      - build:/ros2_ws/build
+      - install:/ros2_ws/install
+      - log:/ros2_ws/log
+      - ./data:/data:ro
+      - ./artifacts:/artifacts
+
+  demo:
+    <<: *workspace
+    command: ["ros2", "run", "object_detection_demo", "replay", "--bag", "/data/stations", "--output", "/artifacts"]
+    volumes:
+      - ./data:/data:ro
+      - ./artifacts:/artifacts
+
+volumes:
+  build:
+  install:
+  log:
