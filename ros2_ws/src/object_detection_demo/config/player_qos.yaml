@@ -1,0 +1,8 @@
+/robot_pose:
+  history: keep_all
+  reliability: reliable
+  durability: transient_local
+/detections:
+  history: keep_all
+  reliability: reliable
+  durability: transient_local

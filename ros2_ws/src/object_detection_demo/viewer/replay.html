@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Station replay</title>
+<style>
+:root {color-scheme:light; --ink:#192f34; --muted:#52666b; --paper:#f5f5ee; --teal:#00756b; --orange:#bc570e}
+* {box-sizing:border-box}
+body {margin:0; background:var(--paper); color:var(--ink); font:15px/1.45 Inter,system-ui,sans-serif}
+main {max-width:1390px; margin:auto; padding:24px clamp(14px,3vw,44px)}
+h1,h2,p {margin:0} h1 {font-size:clamp(28px,4vw,48px); font-weight:650; letter-spacing:-.05em}
+h2 {font-size:20px; letter-spacing:-.03em; margin-bottom:12px}
+header,.controls,.legend,.readings,.actions {display:flex; align-items:center; gap:12px; flex-wrap:wrap}
+header {justify-content:space-between; margin-bottom:17px}
+output,.readings strong {font-variant-numeric:tabular-nums}
+.controls,section {background:#fffef9; border:1px solid #c9d2cd; border-radius:12px}
+.controls {padding:12px 16px; margin-bottom:14px}
+button,select {font:inherit; border:1px solid #91a5a2; color:var(--ink); border-radius:6px; background:white; padding:6px 10px; cursor:pointer}
+button:disabled,select:disabled {opacity:.55; cursor:default}
+#play {background:var(--ink); color:white; min-width:70px} input {accent-color:var(--teal)}
+#time {flex:1; min-width:100px} .layout {display:grid; grid-template-columns:1.3fr 1fr; gap:14px}
+section {padding:clamp(12px,2vw,24px); min-width:0}
+.legend {color:var(--muted); font-size:13px; margin-bottom:6px}
+.key::before {content:""; display:inline-block; width:15px; height:3px; margin:0 6px 3px 0; background:currentColor}
+.raw {color:var(--orange)} .filtered {color:var(--teal)}
+canvas {display:block; width:100%} #map {height:clamp(330px,51vw,540px)}
+#heading {height:104px}
+.intervals {--row-height:78px}
+#headingInterval {height:var(--row-height)} #positionInterval {height:calc(2 * var(--row-height))}
+.intervals h2 {margin:12px 0 2px}
+.spread-key::before {content:""; display:inline-block; width:15px; height:7px; border:1.5px solid #625296; border-radius:50%; margin-right:5px}
+#station {max-width:100%; width:100%; margin:4px 0 6px}
+.readings {justify-content:space-around; margin-bottom:12px; gap:5px}
+.readings span {text-align:center; font-size:13px} .readings strong {display:block; font-size:clamp(19px,2.1vw,28px)}
+.actions {gap:6px} #clock {min-width:110px}
+@media (max-width:760px){.layout{grid-template-columns:1fr} #map{height:330px}.controls{gap:8px}}
+</style>
+<main>
+<header><h1>Station replay</h1><output id="batch"></output></header>
+<div class="controls">
+  <button id="play" type="button">Play</button>
+  <div class="actions"><button id="prev" title="Previous detection batch" aria-label="Previous detection batch">◀</button><button id="next" title="Next detection batch" aria-label="Next detection batch">▶</button></div>
+  <input id="time" type="range" min="0" step="any" value="0" aria-label="Replay time">
+  <output id="clock" for="time"></output>
+  <select id="rate" aria-label="Playback speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option></select>
+</div>
+<div class="layout">
+<section><h2>World view</h2>
+  <div class="legend"><span class="key raw">Measured detection</span><span class="key filtered">Estimated detection</span><span class="spread-key">2σ</span></div>
+  <canvas id="map" aria-label="Robot, raw detections and station tracks with world-frame position covariance ellipses"></canvas>
+</section>
+<section><h2>Station pose</h2>
+  <label for="station">Station ID</label><select id="station"></select>
+  <canvas id="heading" aria-label="Measured and estimated station headings"></canvas>
+  <div class="readings"><span class="raw">Measured<strong id="rawAngle">—</strong></span><span class="filtered">Estimated<strong id="trackAngle">—</strong></span></div>
+  <div class="intervals">
+    <h2>Heading interval</h2><canvas id="headingInterval" aria-label="Range of matched headings and current estimate in degrees"></canvas>
+    <h2>Position interval</h2><canvas id="positionInterval" aria-label="Ranges of matched world x and y positions and current estimates in metres"></canvas>
+  </div>
+</section>
+</div>
+</main>
+<script type="application/json" id="replay-data">REPLAY_DATA_HERE</script>
+<script>
+'use strict';
+const {robot,frames}=JSON.parse(document.getElementById('replay-data').textContent);
+const $=id=>document.getElementById(id);
+const ink='#192f34', teal='#00756b', orange='#bc570e', grid='#dce3db', muted='#52666b';
+const end=Math.max(robot.at(-1)?.[0]??0,frames.at(-1)?.t??0);
+const stationIds = [...new Set(frames.flatMap(frame => frame.tracks.map(track => track.id)))].sort((a,b) => a-b);
+for (const id of stationIds) $('station').add(new Option(String(id), String(id)));
+let selectedId = stationIds[0] ?? null;
+let now=0,index=-1,playing=false,previousTick=0;
+$('time').max=end;
+$('station').disabled=selectedId===null;
+$('play').disabled=end===0;
+const radians=a=>a*Math.PI/180;
+const angleText=a=>a==null?'—':a.toFixed(1)+'°';
+function latest(rows,t,timeOf) {
+  let lo=0,hi=rows.length;
+  while(lo<hi){const mid=(lo+hi)>>>1; if(timeOf(rows[mid])<=t)lo=mid+1; else hi=mid;}
+  return lo-1;
+}
+function surface(id) {
+  const c=$(id), w=c.clientWidth,h=c.clientHeight,d=window.devicePixelRatio||1;
+  if(c.width!==Math.round(w*d)||c.height!==Math.round(h*d)){c.width=Math.round(w*d);c.height=Math.round(h*d);}
+  const g=c.getContext('2d'); g.setTransform(d,0,0,d,0,0); g.clearRect(0,0,w,h);
+  g.lineJoin='round';g.lineCap='round';g.font='12px system-ui';return {g,w,h};
+}
+function line(g,points,color,width=1) {
+  if(!points.length)return;
+  g.beginPath();g.strokeStyle=color;g.lineWidth=width;g.moveTo(...points[0]);
+  for(let i=1;i<points.length;i++)g.lineTo(...points[i]);g.stroke();
+}
+function circle(g,x,y,r,color,fill=false) {
+  g.beginPath();g.arc(x,y,r,0,2*Math.PI);
+  if(fill){g.fillStyle=color;g.fill();}else{g.strokeStyle=color;g.lineWidth=1;g.stroke();}
+}
+function label(g,value,x,y,align='left',color=muted){
+  g.fillStyle=color;g.textAlign=align;g.fillText(value,x,y);
+}
+function arrow(g,x,y,a,length,color,width=2) {
+  g.save();g.translate(x,y);g.rotate(-radians(a));
+  line(g,[[0,0],[length,0]],color,width);
+  line(g,[[length*.68,-length*.19],[length,0],[length*.68,length*.19]],color,width);
+  g.restore();
+}
+const bounds=[Infinity,-Infinity,Infinity,-Infinity];
+function include(x,y) {
+  bounds[0]=Math.min(bounds[0],x);bounds[1]=Math.max(bounds[1],x);
+  bounds[2]=Math.min(bounds[2],y);bounds[3]=Math.max(bounds[3],y);
+}
+for (const [,x,y] of robot)include(x,y);
+for (const frame of frames) {
+  for (const reading of frame.raw) {
+    if (reading) include(reading[0], reading[1]);
+  }
+  for (const {pose: [x,y]} of frame.tracks) include(x,y);
+}
+if(!Number.isFinite(bounds[0]))include(0,0);
+function drawEllipse(g, x, y, ellipse, pixelsPerMetre, isSelected) {
+  if (!ellipse || ellipse.major === 0) return;
+  const {major, minor, angle} = ellipse;
+  g.save();
+  g.translate(x, y);
+  g.rotate(-angle);
+  g.beginPath();
+  if (minor > 0) {
+    g.ellipse(0, 0, major * pixelsPerMetre, minor * pixelsPerMetre, 0, 0, 2 * Math.PI);
+    g.fillStyle = isSelected ? 'rgba(98,82,150,0.32)' : 'rgba(98,82,150,0.17)';
+    g.fill();
+  } else {
+    g.moveTo(-major * pixelsPerMetre, 0);
+    g.lineTo(major * pixelsPerMetre, 0);
+  }
+  g.strokeStyle = isSelected ? '#533f90' : '#8175a7';
+  g.lineWidth = isSelected ? 2 : 1.3;
+  g.stroke();
+  g.restore();
+}
+
+function drawSelectedLabel(g, track, x, y, width, height) {
+  const {ellipse, id} = track;
+  let text = 'Station ' + id;
+  if (ellipse) {
+    text += ' · ' + (ellipse.major * 100).toFixed(2) + ' × ' +
+            (ellipse.minor * 100).toFixed(2) + ' cm';
+  }
+  g.save();
+  g.font = '600 12px system-ui';
+  const labelWidth = g.measureText(text).width + 12;
+  const left = Math.max(2, Math.min(x + 10, width - labelWidth - 2));
+  const top = Math.max(2, Math.min(y - 29, height - 23));
+  g.fillStyle = '#fffef9';
+  g.fillRect(left, top, labelWidth, 18);
+  line(g, [[x, y], [Math.max(left, Math.min(x, left + labelWidth)), top + 18]], '#8175a7');
+  label(g, text, left + 6, top + 13, 'left', '#533f90');
+  g.restore();
+}
+function drawMap(f, chosen) {
+  const {g,w,h}=surface('map'), [xmin,xmax,ymin,ymax]=bounds;
+  const scale=Math.min((w-74)/Math.max(xmax-xmin,1),(h-80)/Math.max(ymax-ymin,1));
+  const X=x=>w/2+(x-(xmin+xmax)/2)*scale, Y=y=>h/2-(y-(ymin+ymax)/2)*scale;
+  const step=Math.max(1,Math.ceil(52/scale));
+  for(let x=Math.ceil(xmin/step)*step;x<=xmax;x+=step){line(g,[[X(x),14],[X(x),h-25]],grid);label(g,x+' m',X(x),h-8,'center');}
+  for(let y=Math.ceil(ymin/step)*step;y<=ymax;y+=step){line(g,[[30,Y(y)],[w-9,Y(y)]],grid);label(g,y+' m',2,Y(y)-4);}
+  const r=latest(robot,now,p=>p[0]);
+  if(r>=0){
+    g.beginPath();g.strokeStyle='#9caeb2';g.lineWidth=1.5;
+    for(let i=0;i<=r;i++){const [,x,y]=robot[i];if(i===0)g.moveTo(X(x),Y(y));else g.lineTo(X(x),Y(y));}g.stroke();
+  }
+  const tracks = f?.tracks ?? [];
+  const ellipseScale = scale * 8;
+  for (const {id, pose:[x,y], ellipse} of tracks) {
+    drawEllipse(g, X(x), Y(y), ellipse, ellipseScale, id === chosen?.id);
+  }
+  for(const reading of f?.raw??[]){
+    if (!reading) continue;
+    const [x,y,a]=reading;
+    circle(g,X(x),Y(y),3,orange);arrow(g,X(x),Y(y),a,21,orange,2);
+  }
+  for(const {id,pose:[x,y,a]} of tracks){
+    circle(g,X(x),Y(y),2.6,teal,true);arrow(g,X(x),Y(y),a,14,teal,2.5);
+    if (id === chosen?.id) continue;
+    g.textAlign='left';g.strokeStyle='#fffef9';g.lineWidth=3;
+    g.strokeText(id,X(x)+7,Y(y)-9);label(g,id,X(x)+7,Y(y)-9,'left',ink);
+  }
+  if(r>=0){const [,x,y,a]=robot[r];circle(g,X(x),Y(y),5,ink,true);arrow(g,X(x),Y(y),a,23,ink,3);}
+  if (chosen) drawSelectedLabel(g, chosen, X(chosen.pose[0]), Y(chosen.pose[1]), w, h);
+}
+function drawHeading(raw,filtered) {
+  const {g,w,h}=surface('heading'), y=h/2+5, rad=Math.min((h-35)/2,w*.16);
+  for(const [x,a,color] of [[w*.25,raw,orange],[w*.75,filtered,teal]]){
+    circle(g,x,y,rad,grid);line(g,[[x-rad,y],[x+rad,y]],grid);line(g,[[x,y-rad],[x,y+rad]],grid);
+    label(g,'+y',x,y-rad-6,'center');label(g,'+x',x+rad+2,y-5);
+    if(a!=null){arrow(g,x,y,a,rad*.86,color,3);circle(g,x,y,3,color,true);}
+  }
+}
+function signedDegrees(angle) {
+  return ((angle + 180) % 360 + 360) % 360 - 180;
+}
+
+// Put the axis seam in the largest empty arc so +179° and −179° stay neighbours.
+function headingCentre(angles) {
+  const sorted = angles.map(signedDegrees).sort((a, b) => a - b);
+  let largestGap = sorted[0] + 360 - sorted.at(-1);
+  let start = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const gap = sorted[i] - sorted[i - 1];
+    if (gap > largestGap) {
+      largestGap = gap;
+      start = sorted[i];
+    }
+  }
+  return signedDegrees(start + (360 - largestGap) / 2);
+}
+
+const histories = new Map(stationIds.map(id => [id, {estimates: [], readings: []}]));
+frames.forEach((frame, batch) => {
+  for (const track of frame.tracks) {
+    const history = histories.get(track.id);
+    history.estimates.push({batch, pose: track.pose});
+    if (track.raw != null) history.readings.push({batch, pose: frame.raw[track.raw]});
+  }
+});
+
+function drawInterval({g, w}, y, name, samples, estimate, minPadding, format) {
+  let min = Infinity, max = -Infinity;
+  for (const value of samples) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  const low = Math.min(min, estimate), high = Math.max(max, estimate);
+  const padding = Math.max(minPadding, (high - low) * 0.06);
+  const left = 9, right = w - 9;
+  const X = value => left + (value - low + padding) / (high - low + 2 * padding) * (right - left);
+  g.font = '500 15px system-ui';
+  label(g, name, left, y - 17);
+  label(g, format(estimate), right, y - 17, 'right', teal);
+  line(g, [[left, y], [right, y]], grid);
+  if (samples.length) {
+    line(g, [[X(min), y], [X(max), y]], orange, 1.5);
+    samples.forEach((value, i) => circle(g, X(value), y + (i % 3 - 1) * 4, 3.4, orange, true));
+  }
+  const x = X(estimate);
+  g.fillStyle = teal;
+  g.beginPath();
+  g.moveTo(x, y + 2);
+  g.lineTo(x - 6, y + 12);
+  g.lineTo(x + 6, y + 12);
+  g.closePath();
+  g.fill();
+  g.font = '14px system-ui';
+  label(g, format(low - padding), left, y + 31);
+  label(g, format(high + padding), right, y + 31, 'right');
+}
+
+function drawIntervals(estimate, readings) {
+  const heading = surface('headingInterval'), position = surface('positionInterval');
+  if (!estimate) return;
+  const angles = readings.map(sample => sample.pose[2]);
+  const centre = headingCentre(angles.concat(estimate[2]));
+  const project = angle => centre + signedDegrees(angle - centre);
+  drawInterval(heading, heading.h / 2, 'Yaw', angles.map(project), project(estimate[2]), 0.1,
+               angle => angleText(signedDegrees(angle)));
+  for (const [i, name] of ['World x', 'World y'].entries()) {
+    drawInterval(position, (i + 0.5) * position.h / 2, name, readings.map(sample => sample.pose[i]), estimate[i],
+                 0.001, value => value.toFixed(3) + ' m');
+  }
+}
+function render() {
+  const f = frames[index];
+  const chosen = f?.tracks.find(track => track.id === selectedId);
+  const history = histories.get(selectedId);
+  const estimate = history?.estimates[latest(history.estimates, index, sample => sample.batch)]?.pose;
+  const readings = history ? history.readings.slice(0, latest(history.readings, index, sample => sample.batch) + 1) : [];
+  const estimated = estimate?.[2];
+  const measured = readings.at(-1)?.pose[2];
+  $('trackAngle').textContent = angleText(estimated);
+  $('rawAngle').textContent = angleText(measured);
+  $('clock').textContent=now.toFixed(3)+' / '+end.toFixed(2)+' s';
+  $('batch').textContent='Detection batch '+(index+1)+' / '+frames.length;
+  $('time').value=now;$('prev').disabled=index<=0;$('next').disabled=index+1>=frames.length;
+  drawMap(f,chosen);drawHeading(measured,estimated);drawIntervals(estimate, readings);
+}
+function seek(t,ordinal=latest(frames,t,f=>f.t)) {now=t;index=ordinal;render();}
+function pause() {playing=false;$('play').textContent='Play';cancelAnimationFrame(animation);}
+let animation=0;
+function tick(clock) {
+  if(!playing)return;
+  const t=Math.min(end,now+(clock-previousTick)/1000*Number($('rate').value));
+  previousTick=clock;seek(t);if(t===end)pause();else animation=requestAnimationFrame(tick);
+}
+$('station').onchange=()=>{
+  selectedId = Number($('station').value);
+  render();
+};
+$('time').oninput=e=>{pause();seek(Number(e.target.value));};
+for(const [button,offset] of [['prev',-1],['next',1]])$(button).onclick=()=>{pause();const i=index+offset;seek(frames[i].t,i);};
+$('play').onclick=()=>{if(playing){pause();return;}if(now>=end)seek(0);playing=true;$('play').textContent='Pause';previousTick=performance.now();animation=requestAnimationFrame(tick);};
+seek(frames[0]?.t ?? 0, frames.length ? 0 : -1);
+window.addEventListener('resize',render);
+</script>
+</html>
